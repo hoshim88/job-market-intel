@@ -130,6 +130,22 @@ class MatchResult(MatchDetails):
     score: int = Field(ge=0, le=100, description="The weighted score from calculate_score")
 
 
+class WhyLine(BaseModel):
+    """One short sentence about one job in the digest."""
+
+    job_id: int = Field(description="The job_id exactly as it was given")
+    why: str = Field(description="One short sentence on why the job is in the digest, based on its match_reasons")
+
+
+class DigestText(BaseModel):
+    """The short texts the AI writes for the digest. Python adds every number, score, title and link."""
+
+    why_lines: list[WhyLine] = Field(description="One entry for every given job")
+    tip: str = Field(
+        description="One or two sentences on how to learn the first skill in skill_gaps. Empty if there are no gaps"
+    )
+
+
 def skill_key(name: str) -> str:
     """Make skill names comparable: 'SQL', 'sql' and ' Sql ' all get the same key."""
     return name.strip().casefold()
