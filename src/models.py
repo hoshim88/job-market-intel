@@ -69,6 +69,9 @@ SCORE_WEIGHTS = {
     "location_score": 15,
 }
 
+# The highest total for a job with location_score 0, which means "not possible".
+MAX_SCORE_IF_NOT_POSSIBLE = 30
+
 
 class MatchDetails(BaseModel):
     """The fields the AI fills in when it compares one job with the CV."""
@@ -77,8 +80,12 @@ class MatchDetails(BaseModel):
         max_length=3,
         description="The main reasons why the job fits or does not fit the CV. At most 3 short points",
     )
-    matched_skills: list[str] = Field(description="Skills the job asks for that the CV shows")
-    missing_skills: list[str] = Field(description="Skills the job asks for that the CV does not show")
+    matched_skills: list[str] = Field(
+        description=(
+            "The required skills that the CV shows. Copy the names exactly from the job's required_skills. "
+            "Include only skills the CV clearly shows."
+        )
+    )
     language_fit: Literal["fits", "check", "does not fit"] = Field(
         description=(
             "'fits' if the CV shows every human language the job requires, at the required level. "
@@ -88,14 +95,6 @@ class MatchDetails(BaseModel):
     )
     location_note: str = Field(
         description="One short line on how the job's location and work mode fit the CV"
-    )
-    skills_score: int = Field(
-        ge=0,
-        le=100,
-        description=(
-            "How well the skills in the CV cover the skills of the job, from 0 (none) to 100 (all). "
-            "Required skills count more than nice-to-have skills."
-        ),
     )
     seniority_score: int = Field(
         ge=0,
@@ -124,13 +123,52 @@ class MatchDetails(BaseModel):
 
 
 class MatchResult(MatchDetails):
-    """One match: all fields of MatchDetails plus the final score. Python sets the score, never the AI."""
+    """One match: all fields of MatchDetails plus the fields that Python sets, never the AI."""
 
+    missing_skills: list[str] = Field(description="The required skills that were not matched")
+    skills_score: int = Field(ge=0, le=100, description="The percentage of required skills that were matched")
     score: int = Field(ge=0, le=100, description="The weighted score from calculate_score")
 
 
-def calculate_score(details: MatchDetails) -> int:
+def skill_key(name: str) -> str:
+    """Make skill names comparable: 'SQL', 'sql' and ' Sql ' all get the same key."""
+    return name.strip().casefold()
+
+
+def compare_skills(required_skills: list[str], matched_skills: list[str]) -> tuple[list[str], list[str], int]:
+    """Return the matched skills, the missing skills and the skills score (0 to 100)."""
+    matched_keys = {skill_key(name) for name in matched_skills}
+    # A dictionary keeps one name per key, so a skill that is listed twice counts once.
+    required = {}
+    for name in required_skills:
+        required.setdefault(skill_key(name), name)
+    if not required:
+        return [], [], 50
+
+    # Every required skill goes into exactly one of the two lists.
+    matched = [name for key, name in required.items() if key in matched_keys]
+    missing = [name for key, name in required.items() if key not in matched_keys]
+
+    # round() would turn 12.5 into 12, so add a half and cut off the decimals instead.
+    skills_score = int(len(matched) / len(required) * 100 + 0.5)
+    return matched, missing, skills_score
+
+
+def find_unknown_skills(required_skills: list[str], matched_skills: list[str]) -> list[str]:
+    """Return the names from the agent that are not in the job's required skills."""
+    required_keys = {skill_key(name) for name in required_skills}
+    return [name for name in matched_skills if skill_key(name) not in required_keys]
+
+
+def calculate_score(details: MatchDetails, skills_score: int) -> int:
     """Combine the four part scores into one score from 0 to 100. An exact half rounds up."""
-    total = sum(getattr(details, name) * weight for name, weight in SCORE_WEIGHTS.items())
+    # The agent gives three part scores. The skills score comes from compare_skills.
+    part_scores = {**details.model_dump(), "skills_score": skills_score}
+    total = sum(part_scores[name] * weight for name, weight in SCORE_WEIGHTS.items())
     # The weights are percentages, so divide by 100. Adding 50 first makes // round to the nearest number.
-    return (total + 50) // 100
+    score = (total + 50) // 100
+
+    # The location gate: good skills cannot lift a job that is not possible.
+    if details.location_score == 0:
+        score = min(score, MAX_SCORE_IF_NOT_POSSIBLE)
+    return score
