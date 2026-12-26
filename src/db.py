@@ -122,6 +122,25 @@ def update_last_seen(conn: psycopg.Connection, urls: list[str]) -> None:
     conn.execute("UPDATE jobs SET last_seen_at = now() WHERE url = ANY(%s)", (urls,))
 
 
+def find_skipped_urls(conn: psycopg.Connection, urls: list[str]) -> set[str]:
+    """Return the URLs that are in the skipped_urls table. Return an empty set if there is no such table yet."""
+    # A dry run cannot create the table. to_regclass gives NULL instead of an error if a table does not exist.
+    if conn.execute("SELECT to_regclass('skipped_urls')").fetchone()[0] is None:
+        return set()
+    rows = conn.execute("SELECT url FROM skipped_urls WHERE url = ANY(%s)", (urls,)).fetchall()
+    return {row[0] for row in rows}
+
+
+def save_skipped_urls(
+    conn: psycopg.Connection, reasons: dict[str, Literal["closed", "not_a_job_post"]]
+) -> None:
+    """Save URLs that later runs must skip, as url -> reason. Known URLs stay as they are. The caller commits."""
+    for url, reason in reasons.items():
+        conn.execute(
+            "INSERT INTO skipped_urls (url, reason) VALUES (%s, %s) ON CONFLICT (url) DO NOTHING", (url, reason)
+        )
+
+
 def start_run(conn: psycopg.Connection) -> int:
     """Add a pipeline run with the status 'running' and return its run_id. The caller commits."""
     row = conn.execute("INSERT INTO pipeline_runs (status) VALUES ('running') RETURNING run_id").fetchone()

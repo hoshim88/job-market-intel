@@ -23,9 +23,11 @@ from src.db import (
     PROJECT_ROOT,
     create_tables,
     find_known_urls,
+    find_skipped_urls,
     finish_run,
     get_connection,
     save_jobs,
+    save_skipped_urls,
     start_run,
     update_last_seen,
 )
@@ -126,27 +128,38 @@ async def search_step(state: RunState) -> list[str]:
 
 
 def skip_known_step(urls: list[str], limit: int, dry_run: bool, state: RunState) -> list[str]:
-    """Return the new URLs, at most limit. For known jobs, update only last_seen_at."""
+    """Return the new URLs, at most limit. For known jobs, update only last_seen_at.
+
+    URLs that an earlier run found closed or not a job post are removed too.
+    """
     state.step = "skip known jobs"
     started = time.perf_counter()
     with open_database(dry_run) as conn:
         known = find_known_urls(conn, urls)
+        skipped = find_skipped_urls(conn, urls) - known  # count each URL only once
         if known and not dry_run:
             update_last_seen(conn, list(known))
-    new_urls = [url for url in urls if url not in known]
+    new_urls = [url for url in urls if url not in known and url not in skipped]
     selected = new_urls[:limit]
     logger.info(
-        "Skip known jobs: %d known, %d new, %d selected, %s",
-        len(known), len(new_urls), len(selected), seconds_since(started),
+        "Skip known jobs: %d known, %d skipped before, %d new, %d selected, %s",
+        len(known), len(skipped), len(new_urls), len(selected), seconds_since(started),
     )
     return selected
 
 
-async def extract_group(urls: list[str], postings: list[JobPosting], state: RunState) -> None:
-    """Extract one group of URLs and add every open job to postings. One bad page does not stop the others."""
+async def extract_group(
+    urls: list[str], postings: list[JobPosting], skipped: dict[str, str], state: RunState
+) -> None:
+    """Extract one group of URLs. One bad page does not stop the others.
+
+    Add every open job to postings, and every closed page or page that is not a job post to skipped.
+    Pages with other problems go into neither, so a later run tries them again.
+    """
     page_texts, _, failed_pages = fetch_pages(urls)
     for url, reason in failed_pages.items():
         if is_closed(reason):
+            skipped[url] = "closed"
             state.closed += 1
             logger.info("CLOSED: %s", url)
         else:
@@ -164,18 +177,20 @@ async def extract_group(urls: list[str], postings: list[JobPosting], state: RunS
         if posting.is_job_post:
             postings.append(posting)
         else:
+            skipped[url] = "not_a_job_post"
             state.not_job_posts += 1
             logger.info("NOT A JOB POST: %s", url)
 
 
-def keep_postings(postings: list[JobPosting], dry_run: bool, state: RunState) -> None:
-    """Save the jobs of one group. In a dry run, only print them."""
+def save_group(postings: list[JobPosting], skipped: dict[str, str], dry_run: bool, state: RunState) -> None:
+    """Save the jobs and the skipped URLs of one group together. In a dry run, only print the jobs."""
     if dry_run:
         for posting in postings:
             print(f"{posting.title} | {posting.company} | {posting.url}")
-    elif postings:
+    elif postings or skipped:
         with get_connection() as conn:
             state.jobs_new += save_jobs(conn, postings)["new"]
+            save_skipped_urls(conn, skipped)
 
 
 async def extract_step(urls: list[str], dry_run: bool, state: RunState) -> None:
@@ -186,11 +201,12 @@ async def extract_step(urls: list[str], dry_run: bool, state: RunState) -> None:
     extracted = 0
     for start in range(0, len(urls), GROUP_SIZE):
         postings = []
+        skipped = {}  # url -> reason
         try:
-            await extract_group(urls[start:start + GROUP_SIZE], postings, state)
+            await extract_group(urls[start:start + GROUP_SIZE], postings, skipped, state)
         finally:
-            # Runs even if a service fails in the middle of a group, so finished jobs are not lost.
-            keep_postings(postings, dry_run, state)
+            # Runs even if a service fails in the middle of a group, so finished work is not lost.
+            save_group(postings, skipped, dry_run, state)
             extracted += len(postings)
     logger.info(
         "Extract and save: %d extracted, %d saved as new, %d closed, %d not a job post, %d errors, %s",

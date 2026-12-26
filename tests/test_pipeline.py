@@ -61,7 +61,8 @@ def fakes(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     state = SimpleNamespace(
         found=[make_url(1), make_url(2)],  # URLs the search keeps
-        known=set(),        # URLs that are already in the database
+        known=set(),        # URLs that are already in the jobs table
+        skipped_before=set(),  # URLs that are already in the skipped_urls table
         page_errors={},     # url -> error text of Tavily for this page
         agent_errors={},    # url -> error of the extractor agent
         not_job_posts=set(),
@@ -70,7 +71,7 @@ def fakes(monkeypatch, caplog):
         failed_scores=0,
         text_failed=False,
         # What happened:
-        groups=[], extracted=[], saved=[], seen=[], writes=[], finished=[], traces=[], waits=[],
+        groups=[], extracted=[], saved=[], skipped={}, seen=[], writes=[], finished=[], traces=[], waits=[],
         match_limits=[], connections=[],
     )
 
@@ -122,6 +123,11 @@ def fakes(monkeypatch, caplog):
         state.saved.append([job.url for job in jobs])
         return {"new": len(jobs), "known": 0}
 
+    def fake_save_skipped_urls(conn, reasons):
+        if reasons:
+            state.writes.append("skipped urls")
+        state.skipped |= reasons
+
     def fake_update_last_seen(conn, urls):
         state.writes.append("last seen")
         state.seen += urls
@@ -146,6 +152,8 @@ def fakes(monkeypatch, caplog):
     monkeypatch.setattr(pipeline, "get_connection", fake_connection)
     monkeypatch.setattr(pipeline, "create_tables", lambda conn: state.writes.append("tables"))
     monkeypatch.setattr(pipeline, "find_known_urls", lambda conn, urls: state.known & set(urls))
+    monkeypatch.setattr(pipeline, "find_skipped_urls", lambda conn, urls: state.skipped_before & set(urls))
+    monkeypatch.setattr(pipeline, "save_skipped_urls", fake_save_skipped_urls)
     monkeypatch.setattr(pipeline, "update_last_seen", fake_update_last_seen)
     monkeypatch.setattr(pipeline, "save_jobs", fake_save_jobs)
     monkeypatch.setattr(pipeline, "start_run", fake_start_run)
@@ -189,6 +197,16 @@ def test_limit_counts_only_new_jobs(fakes):
     assert fakes.match_limits == [3]
 
 
+def test_skipped_url_is_not_fetched_and_takes_no_place_in_the_limit(fakes, caplog):
+    fakes.found = [make_url(number) for number in range(5)]
+    fakes.known = {make_url(0)}
+    fakes.skipped_before = {make_url(1), make_url(2)}
+    assert pipeline.main(["--limit", "2"]) == 0
+    assert fakes.groups == [("basic", [make_url(3), make_url(4)])]
+    assert fakes.seen == [make_url(0)]
+    assert "1 known, 2 skipped before, 2 new, 2 selected" in caplog.text
+
+
 @pytest.mark.parametrize("limit", ["0", "-1", "many"])
 def test_wrong_limit_is_refused(fakes, limit):
     with pytest.raises(SystemExit):
@@ -226,9 +244,23 @@ def test_closed_pages_and_other_pages_are_not_errors(fakes, caplog):
     fakes.not_job_posts = {make_url(2)}
     assert pipeline.main([]) == 0
     assert fakes.saved == [[make_url(3)]]
+    assert fakes.skipped == {make_url(1): "closed", make_url(2): "not_a_job_post"}
     assert fakes.finished[0][1] == "success"
     assert f"CLOSED: {make_url(1)}" in caplog.messages
     assert f"NOT A JOB POST: {make_url(2)}" in caplog.messages
+
+
+def test_pages_with_other_problems_are_not_remembered(fakes):
+    fakes.page_errors = {make_url(1): "Fake problem"}
+    fakes.agent_errors = {make_url(2): RuntimeError("fake")}
+    assert pipeline.main([]) == 0
+    assert fakes.skipped == {}
+
+
+def test_group_without_open_jobs_still_saves_its_skipped_urls(fakes):
+    fakes.page_errors = {url: "404 Not Found" for url in fakes.found}
+    assert pipeline.main([]) == 0
+    assert fakes.skipped == {url: "closed" for url in fakes.found}
 
 
 @pytest.mark.parametrize("change", [{"failed_scores": 1}, {"text_failed": True}])
@@ -265,10 +297,13 @@ def test_too_many_requests_twice_stops_the_run(fakes):
     assert fakes.finished[0][1] == "failed"
 
 
-def test_service_error_inside_a_group_keeps_the_finished_jobs(fakes):
+def test_service_error_inside_a_group_keeps_the_finished_work(fakes):
+    fakes.found = [make_url(1), make_url(2), make_url(3)]
+    fakes.page_errors = {make_url(3): "404 Not Found"}
     fakes.agent_errors = {make_url(2): psycopg.OperationalError("fake")}
     assert pipeline.main([]) == 1
     assert fakes.saved == [[make_url(1)]]
+    assert fakes.skipped == {make_url(3): "closed"}
 
 
 def test_error_while_matching_keeps_the_number_of_scores(fakes):
@@ -303,7 +338,10 @@ def test_database_that_is_down_is_a_clear_error(fakes, monkeypatch, caplog):
 
 
 def test_dry_run_writes_nothing(fakes, capsys):
+    fakes.found = [make_url(1), make_url(2), make_url(3), make_url(4)]
     fakes.known = {make_url(1)}
+    fakes.page_errors = {make_url(3): "404 Not Found"}
+    fakes.not_job_posts = {make_url(4)}
     assert pipeline.main(["--dry-run"]) == 0
 
     assert fakes.writes == []

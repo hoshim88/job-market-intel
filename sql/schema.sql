@@ -45,3 +45,9 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     jobs_scored INTEGER NOT NULL DEFAULT 0,
     errors INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS skipped_urls (
+    url TEXT PRIMARY KEY,
+    reason TEXT NOT NULL CHECK (reason IN ('closed', 'not_a_job_post')),
+    skipped_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

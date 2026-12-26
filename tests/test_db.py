@@ -3,11 +3,13 @@
 from src.db import (
     create_tables,
     find_known_urls,
+    find_skipped_urls,
     finish_run,
     get_connection,
     get_unscored_jobs,
     save_jobs,
     save_score,
+    save_skipped_urls,
     start_run,
     update_last_seen,
 )
@@ -125,6 +127,35 @@ def test_pipeline_run_is_started_and_finished():
 
         finish_run(conn, run_id, "partial", jobs_found=4, jobs_new=3, jobs_scored=2, errors=1)
         assert conn.execute(row_sql, (run_id,)).fetchone() == ("partial", False, 4, 3, 2, 1)
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_saving_a_skipped_url_twice_keeps_the_first_reason():
+    url = "https://example.com/fake-skipped-page-for-test"
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        save_skipped_urls(conn, {url: "closed"})
+        save_skipped_urls(conn, {url: "not_a_job_post"})
+
+        rows = conn.execute("SELECT reason FROM skipped_urls WHERE url = %s", (url,)).fetchall()
+        assert rows == [("closed",)]
+        assert find_skipped_urls(conn, [url, "https://example.com/unknown"]) == {url}
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_missing_skipped_urls_table_gives_an_empty_set():
+    conn = get_connection()
+    try:
+        # PostgreSQL now looks for tables only among temporary ones, so it cannot find the real table.
+        # LOCAL means only until the rollback. The real table is not touched.
+        conn.execute("SET LOCAL search_path TO pg_temp")
+        assert find_skipped_urls(conn, ["https://example.com/fake"]) == set()
     finally:
         conn.rollback()
         conn.close()
