@@ -63,7 +63,12 @@ For a remote job, use only these rules:
 - 70: use exactly 70 if the job does not say which countries are allowed.
   Write "check allowed countries" in location_note. If the job names a country, also write that country there.
 - 0: use exactly 0 if the job is only open to countries that do not include the country where the person lives.
-- The country field may be only the company's office. If it names another country and nothing says that
+- 0: also use exactly 0 if every country the job lists is outside Europe, and the country where the person lives
+  is not listed. This rule comes before the rule for 70. Do not use it if the job lists no country, or if it
+  names a region that includes Europe, such as EMEA or Worldwide.
+- If you use 0, give the reason in location_note in a few words,
+  for example "Remote, but only Canada and United States are listed".
+- The country field may be only the company's office. If it names another country in Europe and nothing says that
   only people there can apply, the allowed countries are not stated.
 For an onsite or hybrid job, or if the work mode is unknown:
 - 90: the same city as in the CV.
@@ -72,7 +77,7 @@ For an onsite or hybrid job, or if the work mode is unknown:
 - 20: another country in Europe, and the CV does not show that working there is possible.
 - 0: use exactly 0 if the job is outside Europe.
 When to use 0:
-- 0 means "not possible". Use it only in the two cases above. No other rule and no 10-point move can lead to 0.
+- 0 means "not possible". Use it only in the three cases above. No other rule and no 10-point move can lead to 0.
 - Never use 0 for an onsite or hybrid job in the country where the person lives, even if it is outside Europe.
 - If the job lists several countries and at least one is in Europe, do not use 0 for being outside Europe.
 - Europe means the whole continent, not only the EU. For example, the UK, Switzerland and Norway count.
