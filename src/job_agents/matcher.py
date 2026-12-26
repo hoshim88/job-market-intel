@@ -1,8 +1,11 @@
 """The Job Matcher agent: compares jobs with the CV and scores them."""
 
+import logging
+
 from agents import Agent, ModelSettings, RunConfig, Runner
 
 from src.db import PROJECT_ROOT, get_connection, get_unscored_jobs, save_score
+from src.errors import raise_if_service_error
 from src.models import (
     JobPosting,
     MatchDetails,
@@ -11,6 +14,8 @@ from src.models import (
     compare_skills,
     find_unknown_skills,
 )
+
+logger = logging.getLogger(__name__)
 
 MODEL = "gpt-6.1-terra"  # comparing a job with a CV needs reasoning, so not the smallest model
 CV_PATH = PROJECT_ROOT / "data" / "cv.md"
@@ -117,9 +122,10 @@ async def score_job(job_id: int, job: JobPosting, cv_text: str) -> MatchResult:
     run = await Runner.run(job_matcher, prompt, run_config=RUN_CONFIG)
     details = run.final_output
 
-    # Show names that do not match, because Python ignores them in the score.
-    for name in find_unknown_skills(job.required_skills, details.matched_skills):
-        print(f"NOTE:   job {job_id}, not in required_skills: {name}")
+    # Python ignores names that do not match. Log only how many, because a name could come from the CV.
+    unknown_skills = find_unknown_skills(job.required_skills, details.matched_skills)
+    if unknown_skills:
+        logger.warning("NOTE: job %s, %d skill names not in required_skills", job_id, len(unknown_skills))
 
     matched, missing, skills_score = compare_skills(job.required_skills, details.matched_skills)
     fields = details.model_dump()
@@ -132,13 +138,20 @@ async def score_job(job_id: int, job: JobPosting, cv_text: str) -> MatchResult:
     )
 
 
-async def score_new_jobs(limit: int = 5) -> dict[str, int]:
-    """Score jobs that have no score yet, one by one. Return how many were scored and how many failed."""
+async def score_new_jobs(limit: int = 5, counts: dict[str, int] | None = None) -> dict[str, int]:
+    """Score jobs that have no score yet, one by one. Return how many were scored and how many failed.
+
+    Raises ServiceError if OpenAI or the database is down. To know the counts in that case too,
+    pass your own dictionary as counts. It is updated after every job.
+    """
+    if counts is None:
+        counts = {}
+    counts.update(scored=0, failed=0)
+
     cv_text = load_cv()
     with get_connection() as conn:
         unscored_jobs = get_unscored_jobs(conn, limit)
 
-    counts = {"scored": 0, "failed": 0}
     for job_id, job in unscored_jobs:
         try:
             result = await score_job(job_id, job, cv_text)
@@ -146,9 +159,10 @@ async def score_new_jobs(limit: int = 5) -> dict[str, int]:
             with get_connection() as conn:
                 save_score(conn, job_id, result, MODEL)
             counts["scored"] += 1
-            print(f"DONE:   job {job_id}")
+            logger.info("DONE: job %s", job_id)
         except Exception as error:
-            # Print only the error type, because the full message could contain text from the CV.
+            raise_if_service_error(error)
+            # Log only the error type, because the full message could contain text from the CV.
             counts["failed"] += 1
-            print(f"FAILED: job {job_id} ({type(error).__name__})")
+            logger.warning("FAILED: job %s (%s)", job_id, type(error).__name__)
     return counts

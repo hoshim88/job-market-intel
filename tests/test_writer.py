@@ -210,10 +210,12 @@ def test_day_without_matches_does_not_call_the_agent(fakes):
     assert "## Tip" not in digest
 
 
-def test_failed_agent_still_saves_the_digest(fakes, capsys):
+def test_failed_agent_still_saves_the_digest(fakes, caplog):
     fakes.matches = [make_match(1), make_match(2)]
     fakes.error = RuntimeError("Private details from the prompt")
-    path = asyncio.run(writer.write_digest(DAY))
+    path, text_failed = asyncio.run(writer.create_digest(DAY))
+
+    assert text_failed is True
 
     assert len(fakes.calls) == 1
     digest = path.read_text(encoding="utf-8")
@@ -223,6 +225,5 @@ def test_failed_agent_still_saves_the_digest(fakes, capsys):
     assert "## Tip\n\nMost common gap: Spark, missing in 4 matching jobs." in digest
 
     # Only the error type is shown, never the message.
-    output = capsys.readouterr().out
-    assert "FAILED: digest text (RuntimeError)" in output
-    assert "Private details" not in output + digest
+    assert "FAILED: digest text (RuntimeError)" in caplog.messages
+    assert "Private details" not in caplog.text + digest

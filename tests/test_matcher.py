@@ -1,10 +1,13 @@
 """Tests for src/job_agents/matcher.py. They use fakes only: no API, no real database and no real CV."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 
+from src.errors import ServiceError
 from src.job_agents import matcher
 from src.models import JobPosting, MatchDetails
 
@@ -79,7 +82,7 @@ def test_python_sets_the_skills_and_total_score(monkeypatch):
     assert run_config.trace_include_sensitive_data is False
 
 
-def test_skill_name_that_does_not_match_is_printed(monkeypatch, capsys):
+def test_skill_names_that_do_not_match_are_counted(monkeypatch, caplog):
     async def fake_run(agent, prompt, run_config):
         return SimpleNamespace(final_output=make_details(("sql", "Python", "Tableau")))
 
@@ -87,8 +90,8 @@ def test_skill_name_that_does_not_match_is_printed(monkeypatch, capsys):
 
     result = asyncio.run(matcher.score_job(8, make_job(), FAKE_CV))
 
-    # Only Tableau is printed: "sql" matches "SQL", because upper and lower case do not matter.
-    assert capsys.readouterr().out == "NOTE:   job 8, not in required_skills: Tableau\n"
+    # Only Tableau counts: "sql" matches "SQL", because upper and lower case do not matter.
+    assert caplog.messages == ["NOTE: job 8, 1 skill names not in required_skills"]
     assert result.matched_skills == ["SQL", "Python"]
     assert result.skills_score == 40
 
@@ -107,7 +110,8 @@ def test_empty_cv_gives_a_clear_error(monkeypatch, tmp_path):
         matcher.load_cv()
 
 
-def test_one_failed_job_does_not_stop_the_others(monkeypatch, capsys):
+def test_one_failed_job_does_not_stop_the_others(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
     jobs = [(1, make_job("Good job")), (2, make_job("Bad job")), (3, make_job("Good job"))]
     saved = []
 
@@ -132,6 +136,31 @@ def test_one_failed_job_does_not_stop_the_others(monkeypatch, capsys):
     assert counts == {"scored": 2, "failed": 1}
     assert saved == [(1, 73, matcher.MODEL), (3, 73, matcher.MODEL)]
 
-    output = capsys.readouterr().out
-    assert "FAILED: job 2 (RuntimeError)" in output
-    assert FAKE_CV not in output
+    assert "FAILED: job 2 (RuntimeError)" in caplog.messages
+    assert FAKE_CV not in caplog.text
+
+
+def test_lost_database_stops_the_matching_and_keeps_the_counts(monkeypatch):
+    agent_runs = []
+
+    async def fake_run(agent, prompt, run_config):
+        agent_runs.append(prompt)
+        return SimpleNamespace(final_output=make_details())
+
+    def fake_save_score(conn, job_id, result, model):
+        if job_id == 2:
+            raise psycopg.OperationalError("Fake connection problem")
+
+    jobs = [(1, make_job()), (2, make_job()), (3, make_job())]
+    monkeypatch.setattr(matcher, "Runner", SimpleNamespace(run=fake_run))
+    monkeypatch.setattr(matcher, "load_cv", lambda: FAKE_CV)
+    monkeypatch.setattr(matcher, "get_connection", FakeConnection)
+    monkeypatch.setattr(matcher, "get_unscored_jobs", lambda conn, limit: jobs)
+    monkeypatch.setattr(matcher, "save_score", fake_save_score)
+
+    counts = {}
+    with pytest.raises(ServiceError, match="database"):
+        asyncio.run(matcher.score_new_jobs(counts=counts))
+
+    assert counts == {"scored": 1, "failed": 0}
+    assert len(agent_runs) == 2  # job 3 was not sent to the agent

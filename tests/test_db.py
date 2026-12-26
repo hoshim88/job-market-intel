@@ -1,6 +1,16 @@
 """Tests for src/db.py. They need the local PostgreSQL database to be running."""
 
-from src.db import create_tables, get_connection, get_unscored_jobs, save_jobs, save_score
+from src.db import (
+    create_tables,
+    find_known_urls,
+    finish_run,
+    get_connection,
+    get_unscored_jobs,
+    save_jobs,
+    save_score,
+    start_run,
+    update_last_seen,
+)
 from src.models import JobPosting, MatchResult
 
 
@@ -72,6 +82,49 @@ def test_scored_job_is_no_longer_unscored():
         after = dict(get_unscored_jobs(conn, limit=row_count))
         assert job_id not in after
         assert len(after) == len(before) - 1
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_known_urls_are_found_and_only_last_seen_changes():
+    job = make_fake_job()
+    dates_sql = "SELECT first_seen_at, last_seen_at, now() FROM jobs WHERE url = %s"
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        save_jobs(conn, [job])
+        # Move both dates to the past, because now() stays the same inside one transaction.
+        conn.execute("UPDATE jobs SET first_seen_at = '2000-01-01', last_seen_at = '2000-01-01' WHERE url = %s", (job.url,))
+
+        assert find_known_urls(conn, [job.url, "https://example.com/unknown"]) == {job.url}
+        first_seen, last_seen, now = conn.execute(dates_sql, (job.url,)).fetchone()
+        assert first_seen == last_seen
+
+        update_last_seen(conn, [job.url])
+        new_first_seen, new_last_seen, now = conn.execute(dates_sql, (job.url,)).fetchone()
+        assert new_first_seen == first_seen
+        assert new_last_seen == now
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_pipeline_run_is_started_and_finished():
+    row_sql = """
+        SELECT status, finished_at IS NULL, jobs_found, jobs_new, jobs_scored, errors
+        FROM pipeline_runs WHERE run_id = %s
+    """
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        run_id = start_run(conn)
+        assert conn.execute(row_sql, (run_id,)).fetchone() == ("running", True, 0, 0, 0, 0)
+
+        finish_run(conn, run_id, "partial", jobs_found=4, jobs_new=3, jobs_scored=2, errors=1)
+        assert conn.execute(row_sql, (run_id,)).fetchone() == ("partial", False, 4, 3, 2, 1)
     finally:
         conn.rollback()
         conn.close()

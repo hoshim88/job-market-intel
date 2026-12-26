@@ -1,6 +1,7 @@
 """The Digest Writer agent: writes the short texts of the daily digest. Python builds everything else."""
 
 import json
+import logging
 import re
 from datetime import date
 from pathlib import Path
@@ -18,6 +19,8 @@ from src.queries import (
     top_skill_gaps,
     top_skills,
 )
+
+logger = logging.getLogger(__name__)
 
 MODEL = "gpt-6.1-terra"  # choosing the facts that matter for each job needs some reasoning
 DIGEST_DIR = PROJECT_ROOT / "data" / "digests"
@@ -186,8 +189,11 @@ def render_digest(
     return "\n".join(lines)
 
 
-async def write_digest(day: date) -> Path:
-    """Create the digest of one day, save it as a Markdown file and return the path."""
+async def create_digest(day: date) -> tuple[Path, bool]:
+    """Create the digest of one day and save it as a Markdown file.
+
+    Return the path, and True if the agent failed and its texts are missing.
+    """
     # 1. Read everything from the database.
     with get_connection() as conn:
         new_jobs = count_new_jobs(conn, day)
@@ -198,16 +204,24 @@ async def write_digest(day: date) -> Path:
 
     # 2. Call the agent only if there is something to write about. If it fails, go on without its text.
     text = None
+    text_failed = False
     if matches:
         try:
             text = await write_text(matches, gaps)
         except Exception as error:
-            # Print only the error type, because the full message could contain text from the prompt.
-            print(f"FAILED: digest text ({type(error).__name__})")
+            text_failed = True
+            # Log only the error type, because the full message could contain text from the prompt.
+            logger.warning("FAILED: digest text (%s)", type(error).__name__)
 
     # 3. Build the digest and save it. A second run on the same day replaces the file.
     digest = render_digest(day, new_jobs, good_matches, matches, skills, gaps, text)
     DIGEST_DIR.mkdir(parents=True, exist_ok=True)
     path = DIGEST_DIR / f"digest_{day.isoformat()}.md"
     path.write_text(digest, encoding="utf-8")
+    return path, text_failed
+
+
+async def write_digest(day: date) -> Path:
+    """Create the digest of one day, save it as a Markdown file and return the path."""
+    path, _ = await create_digest(day)
     return path

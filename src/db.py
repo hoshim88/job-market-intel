@@ -1,12 +1,14 @@
-"""Saves jobs and their scores in the PostgreSQL database."""
+"""Saves jobs, their scores and the pipeline runs in the PostgreSQL database."""
 
 import os
 from pathlib import Path
+from typing import Literal
 
 import psycopg
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 
+from src.errors import ServiceError
 from src.models import JobPosting, MatchResult
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -50,18 +52,25 @@ INSERT_SCORE_SQL = """
     )
 """
 
+FINISH_RUN_SQL = """
+    UPDATE pipeline_runs
+    SET finished_at = now(), status = %(status)s, jobs_found = %(jobs_found)s, jobs_new = %(jobs_new)s,
+        jobs_scored = %(jobs_scored)s, errors = %(errors)s
+    WHERE run_id = %(run_id)s
+"""
+
 
 def get_connection() -> psycopg.Connection:
     """Open a connection to the database in DATABASE_URL."""
     load_dotenv(PROJECT_ROOT / ".env")
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
-        raise RuntimeError("DATABASE_URL is missing. Add it to the .env file.")
+        raise ServiceError("DATABASE_URL is missing. Add it to the .env file.")
     return psycopg.connect(database_url)
 
 
 def create_tables(conn: psycopg.Connection) -> None:
-    """Run sql/schema.sql. It does nothing if the table already exists."""
+    """Run sql/schema.sql. Tables that already exist stay as they are."""
     schema_path = PROJECT_ROOT / "sql" / "schema.sql"
     conn.execute(schema_path.read_text(encoding="utf-8"))
 
@@ -100,3 +109,41 @@ def get_unscored_jobs(conn: psycopg.Connection, limit: int = 5) -> list[tuple[in
 def save_score(conn: psycopg.Connection, job_id: int, result: MatchResult, model: str) -> None:
     """Save the score of one job. It fails if the job already has a score. The caller commits."""
     conn.execute(INSERT_SCORE_SQL, {**result.model_dump(), "job_id": job_id, "model": model})
+
+
+def find_known_urls(conn: psycopg.Connection, urls: list[str]) -> set[str]:
+    """Return the URLs that are already in the jobs table."""
+    rows = conn.execute("SELECT url FROM jobs WHERE url = ANY(%s)", (urls,)).fetchall()
+    return {row[0] for row in rows}
+
+
+def update_last_seen(conn: psycopg.Connection, urls: list[str]) -> None:
+    """Set last_seen_at to now for these URLs. The caller commits."""
+    conn.execute("UPDATE jobs SET last_seen_at = now() WHERE url = ANY(%s)", (urls,))
+
+
+def start_run(conn: psycopg.Connection) -> int:
+    """Add a pipeline run with the status 'running' and return its run_id. The caller commits."""
+    row = conn.execute("INSERT INTO pipeline_runs (status) VALUES ('running') RETURNING run_id").fetchone()
+    return row[0]
+
+
+def finish_run(
+    conn: psycopg.Connection,
+    run_id: int,
+    status: Literal["success", "partial", "failed"],
+    jobs_found: int,
+    jobs_new: int,
+    jobs_scored: int,
+    errors: int,
+) -> None:
+    """Save how a pipeline run ended. The caller commits."""
+    values = {
+        "run_id": run_id,
+        "status": status,
+        "jobs_found": jobs_found,
+        "jobs_new": jobs_new,
+        "jobs_scored": jobs_scored,
+        "errors": errors,
+    }
+    conn.execute(FINISH_RUN_SQL, values)

@@ -1,6 +1,9 @@
 """The Job Searcher agent: finds recent job posts on the web and decides which ones to keep."""
 
+import logging
 import os
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -8,6 +11,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from agents import Agent, Runner, function_tool
 from pydantic import BaseModel
 from tavily import TavilyClient
+
+from src.errors import ServiceError, can_retry_tavily, find_service_problem, raise_if_service_error
+
+logger = logging.getLogger(__name__)
 
 ROLES = ["junior data analyst", "data engineer", "data quality analyst", "BI analyst"]
 
@@ -35,6 +42,7 @@ MODEL = "gpt-6.1-terra"
 TIME_RANGE = "month"       # Tavily accepts: "day", "week", "month", "year"
 RESULTS_PER_SEARCH = 10    # Tavily allows up to 20
 SNIPPET_LENGTH = 300       # characters of page text to keep per result
+RETRY_WAIT_SECONDS = 5     # how long to wait before the second try of a Tavily call
 
 MarketName = Literal["latvia", "remote_europe"]
 
@@ -42,6 +50,7 @@ MarketName = Literal["latvia", "remote_europe"]
 raw_results = []    # our own copy of everything Tavily returned
 searches = []       # (query, market) of every search
 search_errors = []  # one line for every search that failed
+service_errors = []  # the errors that mean Tavily itself is down
 
 INSTRUCTIONS = """
 You find recent job posts on the web.
@@ -107,8 +116,20 @@ def get_tavily_client() -> TavilyClient:
     # Without a key, TavilyClient gives no error but switches to a keyless mode, so check it here.
     api_key = os.getenv("TAVILY_API_KEY")
     if not api_key:
-        raise RuntimeError("TAVILY_API_KEY is missing. Add it to the .env file.")
+        raise ServiceError("TAVILY_API_KEY is missing. Add it to the .env file.")
     return TavilyClient(api_key=api_key)
+
+
+def call_tavily(function: Callable[..., dict], **settings) -> dict:
+    """Call Tavily. If the problem may be short, such as a lost connection, wait and try once more."""
+    try:
+        return function(**settings)
+    except Exception as error:
+        if not can_retry_tavily(error):
+            raise
+        logger.warning("Tavily call failed (%s), trying once more", type(error).__name__)
+    time.sleep(RETRY_WAIT_SECONDS)
+    return function(**settings)
 
 
 @function_tool
@@ -119,11 +140,15 @@ def tavily_search(query: str, market: MarketName) -> list[dict]:
         query: The role followed by the market's search words, for example "data engineer Riga Latvia".
         market: The market to search in.
     """
+    if service_errors:
+        raise service_errors[0]  # Tavily is down, so do not wait for it again in every search
+
     settings = MARKETS[market]
     searches.append((query, market))
     tavily = get_tavily_client()
     try:
-        response = tavily.search(
+        response = call_tavily(
+            tavily.search,
             query=query,
             topic="general",
             search_depth="basic",
@@ -136,6 +161,9 @@ def tavily_search(query: str, market: MarketName) -> list[dict]:
         )
     except Exception as error:
         search_errors.append(f"{query}: {error}")
+        logger.warning("FAILED: one search (%s)", type(error).__name__)
+        if find_service_problem(error):
+            service_errors.append(error)
         raise  # the SDK then tells the agent that this search failed
 
     results = [
@@ -197,19 +225,33 @@ def sort_results(decisions: list[Decision], results: list[dict]) -> SearchReport
 
 
 async def search_jobs() -> SearchReport:
-    """Let the agent search every role in every market, and return the sorted results."""
+    """Let the agent search every role in every market, and return the sorted results.
+
+    Raises ServiceError if Tavily or OpenAI is down, or if no search worked.
+    """
     get_tavily_client()  # stop here if the key is missing, before the agent starts
 
     # Start clean, so a second call does not mix two runs.
     raw_results.clear()
     searches.clear()
     search_errors.clear()
+    service_errors.clear()
 
     market_lines = "\n".join(f'- {name}: search words "{market["search_words"]}"' for name, market in MARKETS.items())
     task = f"Find recent job posts.\nRoles: {', '.join(ROLES)}\nMarkets:\n{market_lines}"
 
     # max_turns is a safety stop, so a confused agent cannot loop forever.
-    run = await Runner.run(job_searcher, task, max_turns=20)
+    try:
+        run = await Runner.run(job_searcher, task, max_turns=20)
+    except Exception as error:
+        raise_if_service_error(error)
+        raise
+
+    # The SDK hides errors of the tool from us, so check our own lists.
+    if service_errors:
+        raise_if_service_error(service_errors[0])
+    if len(search_errors) == len(searches):  # also true if the agent made no search at all
+        raise ServiceError("No search worked")
 
     report = sort_results(run.final_output.decisions, raw_results)
     report.searches = list(searches)  # copies, because the next run empties the original lists

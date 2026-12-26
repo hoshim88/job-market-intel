@@ -8,9 +8,12 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import requests
 from agents.tool_context import ToolContext
+from tavily.errors import ForbiddenError, InvalidAPIKeyError, UsageLimitExceededError
 
 from src.db import PROJECT_ROOT
+from src.errors import ServiceError
 from src.job_agents import searcher
 from src.job_agents.searcher import Decision, SearchResults
 
@@ -40,22 +43,24 @@ async def call_tool(query: str, market: str):
 
 @pytest.fixture
 def fakes(monkeypatch):
-    """Replace Tavily and the agent run. Tests can change the values."""
-    state = SimpleNamespace(results=[], decisions=[], error=None, tavily_calls=[], agent_runs=0)
+    """Replace Tavily, the wait and the agent run. Each error in errors makes one Tavily call fail."""
+    state = SimpleNamespace(results=[], decisions=[], errors=[], tavily_calls=[], waits=[], agent_runs=0)
 
     def fake_search(**settings):
         state.tavily_calls.append(settings)
-        if state.error:
-            raise state.error
+        if state.errors:
+            raise state.errors.pop(0)
         return {"results": state.results}
 
     async def fake_run(agent, task, max_turns):
         state.agent_runs += 1
         await call_tool("data engineer Riga Latvia", "latvia")
+        await call_tool("BI analyst remote Europe", "remote_europe")
         return SimpleNamespace(final_output=SearchResults(decisions=state.decisions))
 
     monkeypatch.setenv("TAVILY_API_KEY", "fake-key")
     monkeypatch.setattr(searcher, "TavilyClient", lambda api_key: SimpleNamespace(search=fake_search))
+    monkeypatch.setattr(searcher, "time", SimpleNamespace(sleep=state.waits.append))
     monkeypatch.setattr(searcher, "Runner", SimpleNamespace(run=fake_run))
     return state
 
@@ -102,11 +107,11 @@ def test_market_settings_are_sent_to_tavily(fakes):
 
 
 def test_failed_search_is_reported(fakes):
-    fakes.error = RuntimeError("Fake Tavily problem")
+    fakes.errors = [RuntimeError("Fake Tavily problem")]
 
     report = asyncio.run(searcher.search_jobs())
 
-    assert report.jobs == []
+    assert len(report.searches) == 2
     assert report.errors == ["data engineer Riga Latvia: Fake Tavily problem"]
 
 
@@ -119,12 +124,55 @@ def test_second_run_does_not_mix_with_the_first(fakes):
     assert [job["title"] for job in second.not_judged] == ["Fake second"]
     # The first report is still complete after the second run.
     assert [job["title"] for job in first.not_judged] == ["Fake first"]
-    assert len(first.searches) == len(second.searches) == 1
+    assert len(first.searches) == len(second.searches) == 2
+
+
+def test_every_search_failing_stops(fakes):
+    fakes.errors = [RuntimeError("Fake problem"), RuntimeError("Fake problem")]
+    with pytest.raises(ServiceError, match="No search worked"):
+        asyncio.run(searcher.search_jobs())
+
+
+@pytest.mark.parametrize("error", [InvalidAPIKeyError("fake"), ForbiddenError("fake")])
+def test_wrong_key_or_no_credits_stops_without_a_retry(fakes, error):
+    fakes.errors = [error]
+    with pytest.raises(ServiceError):
+        asyncio.run(searcher.search_jobs())
+    assert fakes.waits == []
+    assert len(fakes.tavily_calls) == 1  # the second search did not call Tavily either
+
+
+def make_http_error(status_code: int) -> requests.HTTPError:
+    """Build the error that Tavily's package raises for other status codes."""
+    response = requests.Response()
+    response.status_code = status_code
+    return requests.HTTPError("fake", response=response)
+
+
+SHORT_PROBLEMS = [UsageLimitExceededError("fake"), requests.ConnectionError("fake"), make_http_error(500)]
+
+
+@pytest.mark.parametrize("error", SHORT_PROBLEMS)
+def test_short_problem_is_tried_once_more(fakes, error):
+    fakes.errors = [error]
+    report = asyncio.run(searcher.search_jobs())
+    assert report.errors == []
+    assert fakes.waits == [5]
+    assert len(fakes.tavily_calls) == 3  # one search twice, the other once
+
+
+@pytest.mark.parametrize("error", SHORT_PROBLEMS)
+def test_short_problem_that_comes_back_stops(fakes, error):
+    fakes.errors = [error, error]
+    with pytest.raises(ServiceError):
+        asyncio.run(searcher.search_jobs())
+    assert fakes.waits == [5]
+    assert len(fakes.tavily_calls) == 2
 
 
 def test_missing_key_stops_before_the_agent_runs(fakes, monkeypatch):
     monkeypatch.delenv("TAVILY_API_KEY")
-    with pytest.raises(RuntimeError, match="TAVILY_API_KEY is missing"):
+    with pytest.raises(ServiceError, match="TAVILY_API_KEY is missing"):
         asyncio.run(searcher.search_jobs())
     assert fakes.agent_runs == 0
 

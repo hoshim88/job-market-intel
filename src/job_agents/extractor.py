@@ -4,7 +4,8 @@ import re
 
 from agents import Agent, Runner
 
-from src.job_agents.searcher import get_tavily_client
+from src.errors import raise_if_service_error
+from src.job_agents.searcher import call_tavily, get_tavily_client
 from src.models import JobDetails, JobPosting
 
 MODEL = "gpt-6-luna"     # a small, cheap model is enough for simple extraction
@@ -74,11 +75,15 @@ def is_good(text: str) -> bool:
 
 
 def extract_pages(urls: list[str], **settings) -> tuple[dict, dict]:
-    """Ask Tavily for pages. Return two dictionaries: url -> text, and url -> reason it failed."""
+    """Ask Tavily for pages. Return two dictionaries: url -> text, and url -> reason it failed.
+
+    Raises ServiceError if Tavily itself is down.
+    """
     tavily = get_tavily_client()  # outside the try, so a missing key is not reported as a bad page
     try:
-        response = tavily.extract(urls=urls, format="markdown", **settings)
+        response = call_tavily(tavily.extract, urls=urls, format="markdown", **settings)
     except Exception as error:
+        raise_if_service_error(error)
         return {}, {url: f"The whole call failed: {error}" for url in urls}
 
     texts = {page["url"]: page["raw_content"] or "" for page in response["results"]}
@@ -88,7 +93,10 @@ def extract_pages(urls: list[str], **settings) -> tuple[dict, dict]:
 
 def is_closed(reason: str) -> bool:
     """Return True if the reason a page failed says that the job is closed."""
-    return "404" in reason
+    # Remove web addresses first, because a job ID in them could be 404.
+    text = re.sub(r"https?://\S+", "", reason)
+    # Accept only a separate 404, not a part of something longer, such as "14045", "job-404" or "/jobs/404".
+    return re.search(r"(?<![\w/-])404(?![\w/-])", text) is not None
 
 
 def fetch_pages(urls: list[str]) -> tuple[dict, dict, dict]:
@@ -114,6 +122,8 @@ def fetch_pages(urls: list[str]) -> tuple[dict, dict, dict]:
                 page_texts[url] = texts[url]
                 page_source[url] = name
                 failed_pages.pop(url, None)
+            elif is_closed(failed_pages.get(url, "")):
+                continue  # basic said the page is closed, so keep that reason
             elif url in texts:
                 failed_pages[url] = f"Only {real_text_length(texts[url])} characters of real text"
             else:

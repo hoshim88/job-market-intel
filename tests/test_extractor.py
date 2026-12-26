@@ -134,3 +134,36 @@ def test_agent_error_is_passed_on(fakes):
 
     with pytest.raises(RuntimeError, match="Fake OpenAI problem"):
         asyncio.run(extractor.extract_job(URL))
+
+
+def test_closed_page_stays_closed_if_advanced_gives_another_error(fakes):
+    fakes.answers = {"basic": failure("404 Not Found"), "advanced": failure("Fake other problem")}
+    with pytest.raises(extractor.PageClosedError):
+        asyncio.run(extractor.extract_job(URL))
+
+
+def test_closed_page_stays_closed_if_advanced_gives_weak_text(fakes):
+    fakes.answers = {"basic": failure("404 Not Found"), "advanced": page(WEAK_TEXT)}
+    with pytest.raises(extractor.PageClosedError):
+        asyncio.run(extractor.extract_job(URL))
+
+
+def test_good_text_from_advanced_wins_over_a_404(fakes):
+    fakes.answers["basic"] = failure("404 Not Found")
+    assert asyncio.run(extractor.extract_job(URL)).url == URL
+
+
+@pytest.mark.parametrize("reason", ["404 Not Found", "Error 404", "HTTP error (404).", f"404 for {URL}"])
+def test_real_404_counts_as_closed(reason):
+    assert extractor.is_closed(reason)
+
+
+@pytest.mark.parametrize("reason", [
+    "Failed to fetch https://example.com/404",
+    "Failed to fetch https://example.com/jobs?id=404 in time",
+    "Failed to fetch example.com/jobs/404",
+    "Job 14045 failed",
+    "Job job-404 failed",
+])
+def test_404_in_a_job_id_or_url_does_not_count_as_closed(reason):
+    assert not extractor.is_closed(reason)
