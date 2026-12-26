@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT  NOT NULL,
+    company TEXT NOT NULL,
+    city TEXT NOT NULL,
+    country TEXT NOT NULL,
+    work_mode TEXT NOT NULL,
+    seniority TEXT NOT NULL,
+    languages_required TEXT[] NOT NULL,
+    languages_nice_to_have TEXT[] NOT NULL,
+    required_skills TEXT[] NOT NULL,
+    nice_to_have_skills TEXT[] NOT NULL,
+    salary_text TEXT,
+    posted_date DATE,
+    summary TEXT NOT NULL,
+    min_years_experience INTEGER,
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
