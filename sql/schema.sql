@@ -18,3 +18,19 @@ CREATE TABLE IF NOT EXISTS jobs (
     first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS job_scores (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
+    match_reasons TEXT[] NOT NULL,
+    matched_skills TEXT[] NOT NULL,
+    missing_skills TEXT[] NOT NULL,
+    language_fit TEXT NOT NULL,
+    location_note TEXT NOT NULL,
+    skills_score INTEGER NOT NULL,
+    seniority_score INTEGER NOT NULL,
+    language_score INTEGER NOT NULL,
+    location_score INTEGER NOT NULL,
+    score INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    scored_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

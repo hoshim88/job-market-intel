@@ -1,12 +1,13 @@
-"""Saves jobs in the PostgreSQL database."""
+"""Saves jobs and their scores in the PostgreSQL database."""
 
 import os
 from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
+from psycopg.rows import dict_row
 
-from src.models import JobPosting
+from src.models import JobPosting, MatchResult
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -23,6 +24,30 @@ INSERT_JOB_SQL = """
         %(required_skills)s, %(nice_to_have_skills)s, %(salary_text)s, %(posted_date)s, %(summary)s
     )
     ON CONFLICT (url) DO UPDATE SET last_seen_at = now()
+"""
+
+# NOT EXISTS keeps only the jobs that have no row in job_scores.
+SELECT_UNSCORED_JOBS_SQL = """
+    SELECT
+        id, url, title, company, city, country, work_mode, seniority, min_years_experience,
+        languages_required, languages_nice_to_have, required_skills, nice_to_have_skills,
+        salary_text, posted_date, summary
+    FROM jobs
+    WHERE NOT EXISTS (SELECT 1 FROM job_scores WHERE job_scores.job_id = jobs.id)
+    ORDER BY first_seen_at DESC, id DESC
+    LIMIT %s
+"""
+
+INSERT_SCORE_SQL = """
+    INSERT INTO job_scores (
+        job_id, match_reasons, matched_skills, missing_skills, language_fit, location_note,
+        skills_score, seniority_score, language_score, location_score, score, model
+    )
+    VALUES (
+        %(job_id)s, %(match_reasons)s, %(matched_skills)s, %(missing_skills)s, %(language_fit)s,
+        %(location_note)s, %(skills_score)s, %(seniority_score)s, %(language_score)s,
+        %(location_score)s, %(score)s, %(model)s
+    )
 """
 
 
@@ -60,3 +85,18 @@ def save_jobs(conn: psycopg.Connection, jobs: list[JobPosting]) -> dict[str, int
 
     # 4. Return both counts.
     return {"new": len(jobs_by_url) - known, "known": known}
+
+
+def get_unscored_jobs(conn: psycopg.Connection, limit: int = 5) -> list[tuple[int, JobPosting]]:
+    """Return (job_id, job) pairs for jobs that have no score yet, newest first."""
+    # dict_row gives each row as a dict with the column names as keys.
+    with conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(SELECT_UNSCORED_JOBS_SQL, (limit,)).fetchall()
+
+    # The table has no is_job_post column, because save_jobs saves real job posts only.
+    return [(row.pop("id"), JobPosting(is_job_post=True, **row)) for row in rows]
+
+
+def save_score(conn: psycopg.Connection, job_id: int, result: MatchResult, model: str) -> None:
+    """Save the score of one job. It fails if the job already has a score. The caller commits."""
+    conn.execute(INSERT_SCORE_SQL, {**result.model_dump(), "job_id": job_id, "model": model})
