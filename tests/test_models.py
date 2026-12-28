@@ -3,7 +3,14 @@
 import pytest
 from pydantic import ValidationError
 
-from src.models import MatchDetails, MatchResult, calculate_score, compare_skills, find_unknown_skills
+from src.models import (
+    JobPosting,
+    MatchDetails,
+    MatchResult,
+    calculate_score,
+    compare_skills,
+    find_unknown_skills,
+)
 
 
 def make_details(**changes) -> MatchDetails:
@@ -94,3 +101,43 @@ def test_matched_plus_missing_is_always_required(from_agent):
 
 def test_upper_case_and_duplicates_do_not_matter():
     assert compare_skills(["SQL", "sql", "Python"], ["Sql", "SQL"]) == (["SQL"], ["Python"], 50)
+
+
+@pytest.mark.parametrize(
+    "part", ["seniority_score", "language_score", "location_score", "skills_score", "score"]
+)
+def test_score_below_0_is_rejected(part):
+    fields = {**make_details().model_dump(), "missing_skills": [], "skills_score": 80, "score": 73}
+    MatchResult(**(fields | {part: 0}))  # 0 is the lowest score that is allowed
+    with pytest.raises(ValidationError):
+        MatchResult(**(fields | {part: -1}))
+
+
+def test_unknown_work_mode_is_rejected():
+    fields = {
+        "url": "https://example.com/fake-job",
+        "is_job_post": True,
+        "title": "Fake Data Analyst",
+        "company": "Fake Company",
+        "city": "unknown",
+        "country": "unknown",
+        "work_mode": "remote",
+        "seniority": "unknown",
+        "min_years_experience": None,
+        "languages_required": [],
+        "languages_nice_to_have": [],
+        "required_skills": ["SQL"],
+        "nice_to_have_skills": [],
+        "salary_text": None,
+        "posted_date": None,
+        "summary": "A fake job for the test.",
+    }
+    JobPosting(**fields)  # these values are fine
+    with pytest.raises(ValidationError):
+        JobPosting(**(fields | {"work_mode": "office"}))
+
+
+def test_more_than_3_match_reasons_are_rejected():
+    make_details(match_reasons=["One", "Two", "Three"])  # 3 reasons are fine
+    with pytest.raises(ValidationError):
+        make_details(match_reasons=["One", "Two", "Three", "Four"])

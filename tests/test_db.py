@@ -1,5 +1,7 @@
 """Tests for src/db.py. They need the local PostgreSQL database to be running."""
 
+from psycopg.rows import dict_row
+
 from src.db import (
     create_tables,
     find_known_urls,
@@ -156,6 +158,83 @@ def test_missing_skipped_urls_table_gives_an_empty_set():
         # LOCAL means only until the rollback. The real table is not touched.
         conn.execute("SET LOCAL search_path TO pg_temp")
         assert find_skipped_urls(conn, ["https://example.com/fake"]) == set()
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_same_url_twice_in_one_save_keeps_the_first_job():
+    job = make_fake_job()
+    copy = job.model_copy(update={"title": "Fake copy"})
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        assert save_jobs(conn, [job, copy]) == {"new": 1, "known": 0}
+
+        rows = conn.execute("SELECT title FROM jobs WHERE url = %s", (job.url,)).fetchall()
+        assert rows == [("Fake Data Analyst",)]
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_page_that_is_not_a_job_post_is_not_saved():
+    page = make_fake_job().model_copy(update={"is_job_post": False})
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        assert save_jobs(conn, [page]) == {"new": 0, "known": 0}
+        assert find_known_urls(conn, [page.url]) == set()
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_saving_a_known_job_again_changes_only_last_seen():
+    job = make_fake_job()
+    changed_job = job.model_copy(update={"title": "Fake new title", "required_skills": ["Excel"]})
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        save_jobs(conn, [job])
+        # Move both dates to the past, because now() stays the same inside one transaction.
+        conn.execute("UPDATE jobs SET first_seen_at = '2000-01-01', last_seen_at = '2000-01-01' WHERE url = %s", (job.url,))
+
+        # dict_row gives the row as a dict, so every column is compared.
+        with conn.cursor(row_factory=dict_row) as cursor:
+            before = cursor.execute("SELECT * FROM jobs WHERE url = %s", (job.url,)).fetchone()
+            save_jobs(conn, [changed_job])
+            after = cursor.execute("SELECT * FROM jobs WHERE url = %s", (job.url,)).fetchone()
+
+        now = conn.execute("SELECT now()").fetchone()[0]
+        assert after == before | {"last_seen_at": now}
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_unscored_jobs_are_newest_first_and_limited():
+    base_url = "https://example.com/fake-unscored-job-for-test"
+    # Dates in the far future, so these jobs come before all real jobs in the table.
+    days = {"oldest": "2100-01-01", "same-day-1": "2100-01-02", "same-day-2": "2100-01-02", "newest": "2100-01-03"}
+
+    conn = get_connection()
+    try:
+        create_tables(conn)
+        for name, day in days.items():
+            job = make_fake_job().model_copy(update={"url": f"{base_url}/{name}"})
+            save_jobs(conn, [job])
+            conn.execute("UPDATE jobs SET first_seen_at = %s WHERE url = %s", (day, job.url))
+
+        # With equal dates, the higher id (the job that was saved later) comes first.
+        names = [job.url.removeprefix(f"{base_url}/") for _, job in get_unscored_jobs(conn, limit=4)]
+        assert names == ["newest", "same-day-2", "same-day-1", "oldest"]
+
+        names = [job.url.removeprefix(f"{base_url}/") for _, job in get_unscored_jobs(conn, limit=2)]
+        assert names == ["newest", "same-day-2"]
     finally:
         conn.rollback()
         conn.close()
